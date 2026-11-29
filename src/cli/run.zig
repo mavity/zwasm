@@ -1911,6 +1911,54 @@ fn branchOverCopiesWasm(alloc: std.mem.Allocator, copies: u32) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
+fn simdOverCopiesWasm(alloc: std.mem.Allocator, copies: u32) ![]u8 {
+    const copy = [_]u8{ 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfc, 0x0a, 0x00, 0x00 };
+    const head = [_]u8{
+        0x01, 0x01, 0x7f, // 1 i32 local
+        0xfd, 0x0c, // v128.const
+        0x44, 0x33, 0x22, 0x11,
+        0x88, 0x77, 0x66, 0x55,
+        0xcc, 0xbb, 0xaa, 0x99,
+        0x00, 0xff, 0xee, 0xdd,
+        0xfd, 0x1b, 0x02, // i32x4.extract_lane 2 -> 0x99aabbcc
+        0x21, 0x00, // local.set 0
+    };
+    const tail = [_]u8{ 0x20, 0x00, 0x0b }; // local.get 0; end
+    const body_len: u32 = @intCast(head.len + copies * copy.len + tail.len);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, &.{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // function 0
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory 1
+        0x07, 0x06, 0x01, 0x02, 0x67, 0x6f, 0x00, 0x00, // export "go"
+        0x0a, // code
+    });
+    var body_len_leb: [5]u8 = undefined;
+    const body_len_bytes = uleb(&body_len_leb, body_len);
+    var section_len_leb: [5]u8 = undefined;
+    try out.appendSlice(alloc, uleb(&section_len_leb, 1 + @as(u32, @intCast(body_len_bytes.len)) + body_len));
+    try out.append(alloc, 0x01);
+    try out.appendSlice(alloc, body_len_bytes);
+    try out.appendSlice(alloc, &head);
+    for (0..copies) |_| try out.appendSlice(alloc, &copy);
+    try out.appendSlice(alloc, &tail);
+    return out.toOwnedSlice(alloc);
+}
+
+test "runWasmJit: v128.const over 5600 memory.copy (>1 MiB) executes" {
+    const wasm = try simdOverCopiesWasm(testing.allocator, 5_600);
+    defer testing.allocator.free(wasm);
+
+    var jit_out: std.ArrayList(u8) = .empty;
+    defer jit_out.deinit(testing.allocator);
+    const code = try runWasmJitCaptured(testing.allocator, testing.io, wasm, "go", &.{}, &.{}, &.{}, &.{}, .{}, &jit_out, null, .none);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("-1716864052\n", jit_out.items);
+}
+
 fn uleb(buf: *[5]u8, value: u32) []const u8 {
     var v = value;
     var n: usize = 0;

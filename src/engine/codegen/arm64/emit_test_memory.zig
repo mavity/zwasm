@@ -60,6 +60,37 @@ test "compile: i32.load — emits zero-extend + bounds-check + LDR W reg-offset 
     try testing.expectEqual(@as(u32, 0x54000000), bhi_patched & 0xFF000010);
 }
 
+test "compile: deferred memory-trap branch compiles across a >1 MiB body" {
+    const n: u32 = 70_000;
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(testing.allocator);
+    try f.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 0 });
+    try f.instrs.append(testing.allocator, .{ .op = .@"i32.load", .payload = 4 });
+
+    const ranges = try testing.allocator.alloc(zir.LiveRange, n + 2);
+    defer testing.allocator.free(ranges);
+    const slots = try testing.allocator.alloc(u16, n + 2);
+    defer testing.allocator.free(slots);
+    @memset(slots, 0);
+    ranges[0] = .{ .def_pc = 0, .last_use_pc = 1 };
+    ranges[1] = .{ .def_pc = 1, .last_use_pc = 1 };
+    for (ranges[2..], 2..) |*range, pc| {
+        try f.instrs.append(testing.allocator, .{
+            .op = .@"i64.const",
+            .payload = 0x1111_2222,
+            .extra = 0x3333_4444,
+        });
+        range.* = .{ .def_pc = @intCast(pc), .last_use_pc = @intCast(pc) };
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .end });
+    f.liveness = .{ .ranges = ranges };
+    const alloc: regalloc.Allocation = .{ .slots = slots, .n_slots = 1 };
+    const out = try compile(testing.allocator, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+    defer deinit(testing.allocator, out);
+    try testing.expect(out.bytes.len > inst.reachBytes(i19));
+}
+
 // 32-bit offset lowering. emcc/clang -O2 array
 // indexing with large constant offsets exceeds the d-6 24-bit cap.
 // For offsets > 0xFFFFFF, lower via MOVZ X17, low / MOVK X17, mid /

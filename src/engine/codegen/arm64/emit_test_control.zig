@@ -303,10 +303,63 @@ fn compileBrIfOverConsts(n: u32) Error!emit.EmitOutput {
     return compile(a, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
 }
 
-test "compile: a function whose branches all reach compiles; one a conditional branch cannot span is declined" {
-    const decline_note = @import("../shared/decline_note.zig");
-    decline_note.clear();
-    defer decline_note.clear();
+/// `(if (i32.const 0) (then <n × i64.const>))` — `if`'s `CBZ` skip spans `n × 16`
+/// bytes over the then-arm to `end`.
+fn compileIfOverConsts(n: u32) Error!emit.EmitOutput {
+    const a = testing.allocator;
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(a);
+    try f.instrs.append(a, .{ .op = .@"i32.const", .payload = 0 });
+    try f.instrs.append(a, .{ .op = .@"if" });
+    const ranges = try a.alloc(zir.LiveRange, n + 1);
+    defer a.free(ranges);
+    const slots = try a.alloc(u16, n + 1);
+    defer a.free(slots);
+    @memset(slots, 0);
+    ranges[0] = .{ .def_pc = 0, .last_use_pc = 1 };
+    for (ranges[1..], 2..) |*range, pc| {
+        try f.instrs.append(a, .{ .op = .@"i64.const", .payload = 0x1111_2222, .extra = 0x3333_4444 });
+        range.* = .{ .def_pc = @intCast(pc), .last_use_pc = @intCast(pc) };
+    }
+    try f.instrs.append(a, .{ .op = .end });
+    try f.instrs.append(a, .{ .op = .end });
+    f.liveness = .{ .ranges = ranges };
+    const alloc: regalloc.Allocation = .{ .slots = slots, .n_slots = 1 };
+    return compile(a, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+}
+
+/// `(loop (i32.const 1) <n × i64.const> (i32.const 0) (br_if 0) end)` —
+/// backward `CBNZ` at the end of the loop spans `-(n × 16 + poll + const)`
+/// bytes back to the loop header.
+fn compileLoopBrIfOverConsts(n: u32) Error!emit.EmitOutput {
+    const a = testing.allocator;
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(a);
+    try f.instrs.append(a, .{ .op = .loop });
+    try f.instrs.append(a, .{ .op = .@"i32.const", .payload = 1 });
+    const ranges = try a.alloc(zir.LiveRange, n + 2);
+    defer a.free(ranges);
+    const slots = try a.alloc(u16, n + 2);
+    defer a.free(slots);
+    @memset(slots, 0);
+    ranges[0] = .{ .def_pc = 1, .last_use_pc = 1 };
+    for (ranges[1 .. n + 1], 2..) |*range, pc| {
+        try f.instrs.append(a, .{ .op = .@"i64.const", .payload = 0x1111_2222, .extra = 0x3333_4444 });
+        range.* = .{ .def_pc = @intCast(pc), .last_use_pc = @intCast(pc) };
+    }
+    try f.instrs.append(a, .{ .op = .@"i32.const", .payload = 0 });
+    ranges[n + 1] = .{ .def_pc = n + 2, .last_use_pc = n + 3 };
+    try f.instrs.append(a, .{ .op = .br_if, .payload = 0 });
+    try f.instrs.append(a, .{ .op = .end });
+    try f.instrs.append(a, .{ .op = .end });
+    f.liveness = .{ .ranges = ranges };
+    const alloc: regalloc.Allocation = .{ .slots = slots, .n_slots = 1 };
+    return compile(a, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+}
+
+test "compile: conditional branches beyond imm19 reach compile (>1 MiB)" {
     const reach = inst.reachBytes(i19);
 
     // 60000 constants: 960000 bytes, under imm19's 1 MiB.
@@ -317,12 +370,78 @@ test "compile: a function whose branches all reach compiles; one a conditional b
     const cbnz = std.mem.readInt(u32, out.bytes[body0 + 4 ..][0..4], .little);
     try testing.expectEqual(inst.encCbnzW(9, 1 + 60000 * 4), cbnz);
 
-    // 70000 constants: 1120000 bytes, past it.
-    try testing.expectError(Error.UnsupportedOp, compileBrIfOverConsts(70000));
-    const note = decline_note.take().?;
-    try testing.expectEqualStrings("imm19", note.op);
-    try testing.expect(note.reason.out_of_reach.distance > reach);
-    try testing.expectEqual(reach, note.reason.out_of_reach.reach);
+    // 70000 constants: 1120000 bytes, past imm19's 1 MiB.
+    const long_out = try compileBrIfOverConsts(70000);
+    defer deinit(testing.allocator, long_out);
+    try testing.expect(long_out.bytes.len > reach);
+}
+
+test "compile: long if skip and backward loop br_if compile (>1 MiB)" {
+    const reach = inst.reachBytes(i19);
+    const if_out = try compileIfOverConsts(66_000);
+    defer deinit(testing.allocator, if_out);
+    try testing.expect(if_out.bytes.len > reach);
+
+    const loop_out = try compileLoopBrIfOverConsts(66_000);
+    defer deinit(testing.allocator, loop_out);
+    try testing.expect(loop_out.bytes.len > reach);
+}
+
+test "compile: >1 MiB function with v128.const, i8x16.shuffle, and i8x16.bitmask compiles" {
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{.i32} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(testing.allocator);
+
+    f.simd_consts = try testing.allocator.dupe([16]u8, &.{
+        [_]u8{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+        [_]u8{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+        [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    });
+
+    try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 0 });
+    try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 1 });
+    try f.instrs.append(testing.allocator, .{ .op = .@"i8x16.shuffle", .payload = 2 });
+    try f.instrs.append(testing.allocator, .{ .op = .@"i8x16.bitmask" });
+    try f.instrs.append(testing.allocator, .{ .op = .drop });
+
+    const n_consts: usize = 70_000;
+    for (0..n_consts) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 42 });
+    try f.instrs.append(testing.allocator, .{ .op = .end });
+
+    const n_vregs: usize = 4 + n_consts + 1;
+    const ranges = try testing.allocator.alloc(zir.LiveRange, n_vregs);
+    defer testing.allocator.free(ranges);
+    const slots = try testing.allocator.alloc(u16, n_vregs);
+    defer testing.allocator.free(slots);
+    const tags = try testing.allocator.alloc(regalloc.ShapeTag, n_vregs);
+    defer testing.allocator.free(tags);
+    for (0..n_vregs) |i| {
+        ranges[i] = .{ .def_pc = 0, .last_use_pc = 1 };
+        slots[i] = if (i < 3) @intCast(i) else 0;
+        tags[i] = if (i < 3) .v128 else .scalar;
+    }
+    f.liveness = .{ .ranges = ranges };
+
+    const out = try compile(
+        testing.allocator,
+        &f,
+        .{ .slots = slots, .n_slots = 3, .shape_tags = tags },
+        &.{sig},
+        &.{sig},
+        0,
+        &.{},
+        &.{},
+        .i32,
+        &.{},
+        false,
+        false,
+    );
+    defer deinit(testing.allocator, out);
+    try testing.expect(out.bytes.len > inst.reachBytes(i19));
 }
 
 test "compile: try_table emit populates EmitOutput.exception_handlers" {
