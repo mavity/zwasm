@@ -359,7 +359,7 @@ fn compileLoopBrIfOverConsts(n: u32) Error!emit.EmitOutput {
     return compile(a, &f, alloc, &.{}, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
 }
 
-test "compile: conditional branches beyond imm19 reach compile (>1 MiB)" {
+test "compile: conditional branches beyond imm19 reach are relaxed" {
     const reach = inst.reachBytes(i19);
 
     // 60000 constants: 960000 bytes, under imm19's 1 MiB.
@@ -370,21 +370,61 @@ test "compile: conditional branches beyond imm19 reach compile (>1 MiB)" {
     const cbnz = std.mem.readInt(u32, out.bytes[body0 + 4 ..][0..4], .little);
     try testing.expectEqual(inst.encCbnzW(9, 1 + 60000 * 4), cbnz);
 
-    // 70000 constants: 1120000 bytes, past imm19's 1 MiB.
+    // 70000 constants: 1120000 bytes, past it. The long form is
+    // CBZ over an unconditional B whose imm26 reaches the label.
     const long_out = try compileBrIfOverConsts(70000);
     defer deinit(testing.allocator, long_out);
     try testing.expect(long_out.bytes.len > reach);
+    var long_branch_at: ?usize = null;
+    var byte_offset: usize = 0;
+    while (byte_offset + 4 <= long_out.bytes.len) : (byte_offset += 4) {
+        if (std.mem.readInt(u32, long_out.bytes[byte_offset..][0..4], .little) == inst.encCbzW(9, 2)) {
+            long_branch_at = byte_offset;
+            break;
+        }
+    }
+    try testing.expect(long_branch_at != null);
+    const long_cbz = std.mem.readInt(u32, long_out.bytes[long_branch_at.?..][0..4], .little);
+    const long_b = std.mem.readInt(u32, long_out.bytes[long_branch_at.? + 4 ..][0..4], .little);
+    try testing.expectEqual(inst.encCbzW(9, 2), long_cbz);
+    try testing.expectEqual(inst.encB(1 + 70000 * 4), long_b);
 }
 
-test "compile: long if skip and backward loop br_if compile (>1 MiB)" {
-    const reach = inst.reachBytes(i19);
+test "compile: long if skip and backward loop br_if are relaxed" {
+    // 66_000 constants = 1_056_000 bytes (> imm19 1 MiB reach):
+    //   `if` skip `CBZ W9, target` relaxes to `CBNZ W9, +2 ; B target`.
     const if_out = try compileIfOverConsts(66_000);
     defer deinit(testing.allocator, if_out);
-    try testing.expect(if_out.bytes.len > reach);
+    var if_branch_at: ?usize = null;
+    var byte_offset: usize = 0;
+    while (byte_offset + 4 <= if_out.bytes.len) : (byte_offset += 4) {
+        if (std.mem.readInt(u32, if_out.bytes[byte_offset..][0..4], .little) == inst.encCbnzW(9, 2)) {
+            if_branch_at = byte_offset;
+            break;
+        }
+    }
+    try testing.expect(if_branch_at != null);
+    const if_long_b = std.mem.readInt(u32, if_out.bytes[if_branch_at.? + 4 ..][0..4], .little);
+    try testing.expectEqual(inst.encB(1 + 66_000 * 4), if_long_b);
 
+    // Backward loop `CBNZ W9, header` relaxes to `CBZ W9, +2 ; B header`
+    // with a negative `imm26` displacement back to the loop header (`MOVZ W9, #1`).
     const loop_out = try compileLoopBrIfOverConsts(66_000);
     defer deinit(testing.allocator, loop_out);
-    try testing.expect(loop_out.bytes.len > reach);
+    const loop_target_word = inst.encMovzImm16(9, 1);
+    var loop_target: ?usize = null;
+    var branch_at: ?usize = null;
+    byte_offset = 0;
+    while (byte_offset + 4 <= loop_out.bytes.len) : (byte_offset += 4) {
+        const word = std.mem.readInt(u32, loop_out.bytes[byte_offset..][0..4], .little);
+        if (word == loop_target_word and loop_target == null) loop_target = byte_offset;
+        if (word == inst.encCbzW(9, 2)) branch_at = byte_offset;
+    }
+    try testing.expect(loop_target != null);
+    try testing.expect(branch_at != null);
+    const loop_b = std.mem.readInt(u32, loop_out.bytes[branch_at.? + 4 ..][0..4], .little);
+    const loop_disp = inst.wordDisp(i26, @intCast(branch_at.? + 4), @intCast(loop_target.?)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(inst.encB(loop_disp), loop_b);
 }
 
 test "compile: >1 MiB function with v128.const, i8x16.shuffle, and i8x16.bitmask compiles" {

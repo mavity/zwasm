@@ -1,0 +1,1 @@
+- **Relaxed out-of-range AArch64 JIT conditional branches instead of declining large functions.** Conditional branches (`B.cond`, `CBZ`, `CBNZ`) whose targets exceed the ±1 MiB `imm19` range are now widened to an inverted short branch over an unconditional `B` (`imm26`) via bounded retry passes, allowing large functions to compile and run on the ARM64 JIT.
