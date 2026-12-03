@@ -814,13 +814,8 @@ pub fn emitV128Const(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     if (result_vreg >= ctx.alloc.slots.len) return Error.SlotOverflow;
     const result_v = try gpr.qDefSpilled(ctx.alloc, result_vreg, 0);
 
-    // Emit LDR-Q-literal placeholder (imm19=0) and record fixup.
-    const fixup_byte: u32 = @intCast(ctx.buf.items.len);
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst_neon.encLdrLiteralQ(result_v, 0));
-    try ctx.simd_const_fixups.append(ctx.allocator, .{
-        .byte_offset = fixup_byte,
-        .const_idx = @intCast(ins.payload),
-    });
+    // Emit relaxable LDR-Q-literal placeholder (or ADR+ADD+LDR-Q when selected) and record fixup.
+    try ctx.emitSimdConstLoad(result_v, @intCast(ins.payload));
 
     try gpr.qStoreSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, result_vreg, 0);
     try ctx.pushed_vregs.append(ctx.allocator, result_vreg);

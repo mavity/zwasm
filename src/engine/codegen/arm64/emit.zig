@@ -58,6 +58,7 @@ const computeOutgoingMaxBytes = setup.computeOutgoingMaxBytes;
 const computeLocalLayout = setup.computeLocalLayout;
 const jit_abi = @import("../shared/jit_abi.zig");
 const exception_table = @import("../shared/exception_table.zig");
+const decline_note = @import("../shared/decline_note.zig");
 const trap_registry = @import("../../../platform/trap_registry.zig"); // ADR-0202 D3
 const build_options = @import("build_options");
 const trace = @import("../../../diagnostic/trace.zig");
@@ -218,7 +219,7 @@ pub fn compile(
                 pass + 1,
                 total_branches,
                 long_branches,
-                @intCast(next_selected.items.len),
+                if (has_real_breach) @intCast(next_selected.items.len - long_branches) else 0,
                 pass == 3,
             );
         }
@@ -2025,40 +2026,9 @@ fn compilePass(
                 // reading runtime.trap_flag, NOT by inspecting the
                 // returned value (so a trap doesn't confuse with
                 // "returned 0").
-                if (bounds_fixups.items.len > 0) {
-                    const trap_byte: u32 = @intCast(buf.items.len);
-                    try gpr.writeU32(allocator, &buf, inst.encMovzImm16(17, 1));
-                    try gpr.writeU32(allocator, &buf, inst.encStrImmW(17, abi.runtime_ptr_save_gpr, jit_abi.trap_flag_off));
-                    // D-144 — generic kind=1
-                    // mirror (every trap variant writes trap_kind so
-                    // stale values from earlier invocations cannot
-                    // poison the next FAIL's diagnostic).
-                    try gpr.writeU32(allocator, &buf, inst.encStrImmW(17, abi.runtime_ptr_save_gpr, jit_abi.trap_kind_off));
-                    try gpr.writeU32(allocator, &buf, inst.encMovzImm16(0, 0));
-                    if (frame_bytes > 0) {
-                        const fb_high: u12 = @intCast((frame_bytes >> 12) & 0xFFF);
-                        const fb_low: u12 = @intCast(frame_bytes & 0xFFF);
-                        if (fb_high != 0) try gpr.writeU32(allocator, &buf, inst.encAddImm12Lsl12(31, 31, fb_high));
-                        if (fb_low != 0) try gpr.writeU32(allocator, &buf, inst.encAddImm12(31, 31, fb_low));
-                    }
-                    try gpr.writeU32(allocator, &buf, encLdpFpLrPostIdx());
-                    try gpr.writeU32(allocator, &buf, inst.encRet(abi.link_register));
-                    for (bounds_fixups.items) |fx_byte| {
-                        const orig = std.mem.readInt(u32, buf.items[fx_byte..][0..4], .little);
-                        // Distinguish the placeholder shape by opcode:
-                        //   bits 31..26 == 0b000101 → unconditional B
-                        //                  (`unreachable` op, no condition).
-                        //   bits 31..24 == 0x54     → B.cond (bounds /
-                        //                  sig-mismatch / trap variants).
-                        const new_word: u32 = if ((orig >> 26) == 0b000101)
-                            inst.encB(try gpr.rel(i26, fx_byte, trap_byte))
-                        else blk: {
-                            const cond: inst.Cond = @fromBackingInt(@intCast(@as(u4, @intCast(orig & 0xF))));
-                            break :blk inst.encBCond(cond, try gpr.rel(i19, fx_byte, trap_byte));
-                        };
-                        std.mem.writeInt(u32, buf.items[fx_byte..][0..4], new_word, .little);
-                    }
-                }
+                // Legacy `bounds_fixups` channel has no remaining writers;
+                // all trap branches route through `EmitCindStub` + `branch_relaxation`.
+                std.debug.assert(bounds_fixups.items.len == 0);
 
                 // D-144 — dedicated trap stubs
                 // for call_indirect bounds (kind=2) + sig (kind=3).
@@ -2212,13 +2182,10 @@ fn compilePass(
                         for (consts) |c| try buf.appendSlice(allocator, &c);
                     }
                     for (extra_consts.items) |c| try buf.appendSlice(allocator, &c);
-                    // Patch each LDR-Q-literal's imm19 to point at
-                    // its const-pool entry (signed offset / 4 bytes).
+                    // Patch each LDR-Q-literal's imm19 (or ADR+ADD+LDR-Q when widened).
                     for (simd_const_fixups.items) |fx| {
                         const target_byte: u32 = pool_byte + fx.const_idx * 16;
-                        const orig = std.mem.readInt(u32, buf.items[fx.byte_offset..][0..4], .little);
-                        const patched = inst_neon.patchLdrLiteralQImm19(orig, try gpr.rel(i19, fx.byte_offset, target_byte));
-                        std.mem.writeInt(u32, buf.items[fx.byte_offset..][0..4], patched, .little);
+                        try branch_relaxation.patchLdrQ(fx.fixup, target_byte);
                     }
                 }
                 break;
@@ -2408,6 +2375,18 @@ fn compilePass(
         try eh_builder.entries.toOwnedSlice(allocator)
     else
         &[_]exception_table.HandlerEntry{};
+
+    // Enforce the ±128 MiB `imm26` function-size ceiling explicitly so any
+    // >128 MiB function is cleanly declined.
+    if (buf.items.len > inst.reachBytes(i26)) {
+        decline_note.set("imm26", .{
+            .out_of_reach = .{
+                .distance = buf.items.len,
+                .reach = inst.reachBytes(i26),
+            },
+        });
+        return Error.UnsupportedOp;
+    }
 
     has_real_breach_out.* = branch_relaxation.has_real_breach;
     total_branches_out.* = branch_relaxation.total;

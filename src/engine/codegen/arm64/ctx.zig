@@ -68,8 +68,8 @@ pub const CallFixup = struct {
 /// imm19 field of every SimdConstFixup is patched to the
 /// PC-relative offset of `func.simd_consts[const_idx]`.
 pub const SimdConstFixup = struct {
-    byte_offset: u32, // location of the LDR-Q-literal placeholder
-    const_idx: u32, // index into func.simd_consts
+    fixup: BranchFixup, // relaxable LDR-Q-literal or ADR+ADD+LDR-Q site
+    const_idx: u32, // index into flat const-pool
 };
 
 /// Per-function emit context. Built by `compile()` once after
@@ -334,6 +334,17 @@ pub const EmitCtx = struct {
     /// `imm19` placeholder on pass 1, or 2-word inverted+`B` when selected).
     pub fn emitBranchRelax(self: *EmitCtx, kind: BranchKind) Error!BranchFixup {
         return self.branch_relaxation.emit(kind);
+    }
+
+    /// Emit a relaxable SIMD literal load via `branch_relaxation` (1-word
+    /// `LDR Q<rt>, <label>` on pass 0, or 3-word `ADR + ADD + LDR Q`
+    /// when selected) and record a `SimdConstFixup` for function-close patching.
+    pub fn emitSimdConstLoad(self: *EmitCtx, rt: u5, const_idx: u32) Error!void {
+        const fixup = try self.branch_relaxation.emit(.{ .ldr_q = rt });
+        try self.simd_const_fixups.append(self.allocator, .{
+            .fixup = fixup,
+            .const_idx = const_idx,
+        });
     }
 
     /// Pop two operands + allocate a result vreg. Shared header

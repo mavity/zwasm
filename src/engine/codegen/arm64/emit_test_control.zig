@@ -484,6 +484,107 @@ test "compile: >1 MiB function with v128.const, i8x16.shuffle, and i8x16.bitmask
     try testing.expect(out.bytes.len > inst.reachBytes(i19));
 }
 
+test "compile: 14000 widened v128.consts push an initially <90% br_if past imm19 (3-pass cascade)" {
+    const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
+    var f = ZirFunc.init(0, sig, &.{});
+    defer f.deinit(testing.allocator);
+
+    f.simd_consts = try testing.allocator.dupe([16]u8, &.{
+        [_]u8{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+    });
+
+    const n_simd: usize = 14_000;
+    const n_inner: usize = 55_200; // 14000*4 + 55200*16 = 939_200 < 90% of imm19
+    const n_outer: usize = 10_000; // +160_000 after block -> v128.const pool > imm19
+
+    try f.instrs.append(testing.allocator, .{ .op = .block });
+    try f.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 1 });
+    try f.instrs.append(testing.allocator, .{ .op = .br_if, .payload = 0 });
+    for (0..n_simd) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"v128.const", .payload = 0 });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    for (0..n_inner) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .end });
+    for (0..n_outer) |_| {
+        try f.instrs.append(testing.allocator, .{ .op = .@"i64.const", .payload = 0xBEEFCAFE, .extra = 0xDEADBABE });
+        try f.instrs.append(testing.allocator, .{ .op = .drop });
+    }
+    try f.instrs.append(testing.allocator, .{ .op = .end });
+
+    const n_vregs: usize = 1 + n_simd + n_inner + n_outer;
+    const ranges = try testing.allocator.alloc(zir.LiveRange, n_vregs);
+    defer testing.allocator.free(ranges);
+    const slots = try testing.allocator.alloc(u16, n_vregs);
+    defer testing.allocator.free(slots);
+    const tags = try testing.allocator.alloc(regalloc.ShapeTag, n_vregs);
+    defer testing.allocator.free(tags);
+    for (0..n_vregs) |i| {
+        ranges[i] = .{ .def_pc = 0, .last_use_pc = 1 };
+        slots[i] = 0;
+        tags[i] = if (i >= 1 and i < 1 + n_simd) .v128 else .scalar;
+    }
+    f.liveness = .{ .ranges = ranges };
+
+    const trace = @import("../../../diagnostic/trace.zig");
+    trace.clear();
+
+    const out = try compile(
+        testing.allocator,
+        &f,
+        .{ .slots = slots, .n_slots = 1, .shape_tags = tags },
+        &.{sig},
+        &.{sig},
+        0,
+        &.{},
+        &.{},
+        .i32,
+        &.{},
+        false,
+        false,
+    );
+    defer deinit(testing.allocator, out);
+    // Pass 1 widens 14_000 v128.consts (+112 KiB), pushing br_if from ~939 KiB
+    // past imm19 (~1051 KiB), so pass 2 widens br_if as well.
+    try testing.expect(out.bytes.len > inst.reachBytes(i19));
+
+    var widened_br_if: ?usize = null;
+    var byte_offset: usize = 0;
+    while (byte_offset + 8 <= out.bytes.len) : (byte_offset += 4) {
+        if (std.mem.readInt(u32, out.bytes[byte_offset..][0..4], .little) == inst.encCbzW(9, 2)) {
+            const b_word = std.mem.readInt(u32, out.bytes[byte_offset + 4 ..][0..4], .little);
+            if ((b_word >> 26) == 0b000101) {
+                widened_br_if = byte_offset;
+                break;
+            }
+        }
+    }
+    try testing.expect(widened_br_if != null);
+
+    if (comptime trace.enabled) {
+        var raw_buf: [trace.capacity]trace.TraceEntry = undefined;
+        const n = trace.drain(&raw_buf, trace.capacity);
+        var passes: usize = 0;
+        var long_counts: [4]u32 = undefined;
+        var breaches: [4]u32 = undefined;
+        for (raw_buf[0..n]) |entry| {
+            if (entry.category != .branch_relax) continue;
+            long_counts[passes] = entry.payload_a;
+            breaches[passes] = entry.payload_b & 0xFFFF;
+            passes += 1;
+        }
+        try testing.expectEqual(@as(usize, 3), passes);
+        try testing.expectEqual(@as(u32, 0), long_counts[0]);
+        try testing.expectEqual(long_counts[0] + breaches[0], long_counts[1]);
+        try testing.expectEqual(@as(u32, 1), breaches[1]);
+        try testing.expectEqual(long_counts[1] + breaches[1], long_counts[2]);
+        try testing.expectEqual(@as(u32, 0), breaches[2]);
+    }
+}
+
 test "compile: try_table emit populates EmitOutput.exception_handlers" {
     // EH integration — compile() of a function with
     // a populated try_table block produces an

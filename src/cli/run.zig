@@ -2079,6 +2079,75 @@ test "runWasmJit: v128.const over 5600 memory.copy (>1 MiB) executes" {
     try testing.expectEqualStrings("-1716864052\n", jit_out.items);
 }
 
+/// Single-function `() -> i32` module combining `v128.const`, `i8x16.shuffle`,
+/// and `i8x16.bitmask` near the top with both forward (`br_if $skip`) and
+/// backward (`br $again`) branches over `132_000` global pairs (>1 MiB):
+/// - Iteration 0: falls through `$skip` (`acc += 100`), `iters = 1`, enters `if` (`result = 1`), branches back.
+/// - Iteration 1: takes `br_if $skip` (skips `acc += 100`), `iters = 2`, skips `if`, exits loop.
+/// Returns `acc + iters * 1000 + result` = `65535 + 100 + 2000 + 1` = `67636`.
+fn simdAndBranchesOverGlobalsWasm(alloc: std.mem.Allocator, pairs: u32) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.appendSlice(alloc, &.{
+        0x01, 0x03, 0x7f, // 3 i32 locals: 0=result, 1=acc, 2=iters
+        // v128.const A: even lanes have bit 7 set (0x80), odd lanes 0x00
+        0xfd, 0x0c,
+        0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00,
+        0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00,
+        // v128.const B: odd lanes have bit 7 set (0x80), even lanes 0x00
+        0xfd, 0x0c,
+        0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80,
+        0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80,
+        // i8x16.shuffle: pick even lanes from A, odd lanes from B -> all 0x80
+        0xfd, 0x0d,
+        0, 17, 2, 19, 4, 21, 6, 23, 8, 25, 10, 27, 12, 29, 14, 31,
+        0xfd, 0x64, // i8x16.bitmask -> 0xFFFF (65535)
+        0x21, 0x01, // local.set 1 (acc = 65535)
+        0x03, 0x40, // loop $again
+        0x02, 0x40, //   block $skip
+        0x20, 0x00, 0x0d, 0x00, // local.get 0 (result); br_if $skip
+    });
+    for (0..pairs) |_| try body.appendSlice(alloc, &.{ 0x23, 0x00, 0x24, 0x00 }); // global.get 0; global.set 0
+    try body.appendSlice(alloc, &.{
+        0x20, 0x01, 0x41, 0xe4, 0x00, 0x6a, 0x21, 0x01, // acc += 100 (fall-through only)
+        0x0b, // end $skip
+        0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, // iters += 1
+        0x20, 0x00, 0x45, // result == 0
+        0x04, 0x40, // if
+        0x41, 0x01, 0x21, 0x00, // result = 1
+        0x0c, 0x01, // br $again
+        0x0b, // end if
+        0x0b, // end $again
+        0x20, 0x01, // local.get 1 (acc)
+        0x20, 0x02, 0x41, 0xe8, 0x07, 0x6c, 0x6a, // + iters * 1000
+        0x20, 0x00, 0x6a, // + result
+        0x0b, // end
+    });
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, &.{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // () -> i32
+        0x03, 0x02, 0x01, 0x00, // function 0
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x01, 0x0b, // mutable i32 global 0
+        0x07, 0x06, 0x01, 0x02, 0x67, 0x6f, 0x00, 0x00, // export "go"
+    });
+    try appendSingleFunctionCodeSection(alloc, &out, body.items);
+    return out.toOwnedSlice(alloc);
+}
+
+test "runWasmJit: >1 MiB function exercises v128.const, shuffle, bitmask, and both branch directions" {
+    const wasm = try simdAndBranchesOverGlobalsWasm(testing.allocator, 132_000);
+    defer testing.allocator.free(wasm);
+
+    var jit_out: std.ArrayList(u8) = .empty;
+    defer jit_out.deinit(testing.allocator);
+    const code = try runWasmJitCaptured(testing.allocator, testing.io, wasm, "go", &.{}, &.{}, &.{}, &.{}, .{}, &jit_out, null, .none);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("67636\n", jit_out.items);
+}
+
 fn uleb(buf: *[5]u8, value: u32) []const u8 {
     var v = value;
     var n: usize = 0;
@@ -2111,22 +2180,21 @@ test "runWasmJit: a conditional branch over 132000 global pairs (>1 MiB) execute
 }
 
 test "runWasmJit: a 3-branch long-body module (131065/0+4 padding) executes" {
-    // Middle padding moves B's target without moving A's, separating their
-    // escalation from the 131065+4/0 fixture's final A breach.
+    // With imm19_limit_approach_bytes (>= 90%), A and B widen alongside C on
+    // pass 1, resolving the 3-branch cascade in 2 passes (6 of 7 branches).
     const wasm = try cascadingBranchWasm(testing.allocator, 131_065, false, 0, true);
     defer testing.allocator.free(wasm);
 
-    try expectBranchModule(wasm, 3, .{ .exact = 5 });
+    try expectBranchModule(wasm, 2, .{ .exact = 6 });
 }
 
 test "runWasmJit: a 3-branch long-body module (131065+4/0 padding) executes" {
-    // With all branches short, A and B sit at imm19's forward limit and C is
-    // past it. C's widening pushes B over on pass 1; B's pushes A over on
-    // pass 2, forcing the all-long fallback before the pass-3 compile.
+    // With imm19_limit_approach_bytes (>= 90%), A and B widen alongside C on
+    // pass 1, resolving the 3-branch cascade in 2 passes (6 of 7 branches).
     const wasm = try cascadingBranchWasm(testing.allocator, 131_065, true, 0, false);
     defer testing.allocator.free(wasm);
 
-    try expectBranchModule(wasm, 4, .all);
+    try expectBranchModule(wasm, 2, .{ .exact = 6 });
 }
 
 const ExpectedLongBranches = union(enum) {
