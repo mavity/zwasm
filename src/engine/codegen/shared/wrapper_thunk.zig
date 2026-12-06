@@ -624,8 +624,19 @@ fn emitBLAarch64(
 ) Error!void {
     const bl_site: u64 = @as(u64, params.thunk_offset) + pre_offset;
     // A module's code size sets the distance (imm26: ±128 MiB).
-    const disp_words = a64.wordDisp(i26, bl_site, params.body_offset) orelse return Error.DisplacementOverflow;
-    try writeInsn(allocator, bytes, a64.encBL(disp_words));
+    if (a64.wordDisp(i26, bl_site, params.body_offset)) |disp_words| {
+        try writeInsn(allocator, bytes, a64.encBL(disp_words));
+        return;
+    }
+    // Beyond ±128 MiB: PC-relative ADRP X16 + ADD X16 + BLR X16 (±4 GiB).
+    // Valid because JitBlock starts on a 4 KiB-aligned page boundary.
+    const site_page: i64 = @intCast(bl_site >> 12);
+    const target_page: i64 = @intCast(@as(u64, params.body_offset) >> 12);
+    const page_delta: i21 = @intCast(target_page - site_page);
+    const page_off: u12 = @intCast(params.body_offset & 0xFFF);
+    try writeInsn(allocator, bytes, a64.encAdrp(16, page_delta));
+    try writeInsn(allocator, bytes, a64.encAddImm12(16, 16, page_off));
+    try writeInsn(allocator, bytes, a64.encBlr(16));
 }
 
 fn writeInsn(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), word: u32) Error!void {
@@ -1223,7 +1234,7 @@ test "wrapper_thunk: emit returns UnsupportedOp for 0-result sig" {
     try testing.expectError(Error.UnsupportedOp, r);
 }
 
-test "wrapper_thunk: the aarch64 BL to the body takes a distance imm26 holds and is DisplacementOverflow one past it" {
+test "wrapper_thunk: aarch64 BL uses imm26 in range and ADRP+ADD+BLR X16 past ±128 MiB" {
     const top: u32 = 4 << 25; // 128 MiB
     const sig: FuncType = .{ .params = &.{}, .results = &.{} };
     const cases = [_]struct { thunk: u32, body: u32, word: ?u32 }{
@@ -1235,13 +1246,19 @@ test "wrapper_thunk: the aarch64 BL to the body takes a distance imm26 holds and
     for (cases) |c| {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(testing.allocator);
-        const r = emitBLAarch64(testing.allocator, &bytes, .{ .sig = sig, .body_offset = c.body, .thunk_offset = c.thunk }, 0);
+        try emitBLAarch64(testing.allocator, &bytes, .{ .sig = sig, .body_offset = c.body, .thunk_offset = c.thunk }, 0);
         if (c.word) |w| {
-            try r;
+            try testing.expectEqual(@as(usize, 4), bytes.items.len);
             try testing.expectEqual(w, std.mem.readInt(u32, bytes.items[0..4], .little));
         } else {
-            try testing.expectError(Error.DisplacementOverflow, r);
-            try testing.expectEqual(@as(usize, 0), bytes.items.len);
+            try testing.expectEqual(@as(usize, 12), bytes.items.len);
+            const site_page: i64 = @intCast(@as(u64, c.thunk) >> 12);
+            const target_page: i64 = @intCast(@as(u64, c.body) >> 12);
+            const want_adrp = a64.encAdrp(16, @intCast(target_page - site_page));
+            const want_add = a64.encAddImm12(16, 16, @intCast(c.body & 0xFFF));
+            try testing.expectEqual(want_adrp, std.mem.readInt(u32, bytes.items[0..4], .little));
+            try testing.expectEqual(want_add, std.mem.readInt(u32, bytes.items[4..8], .little));
+            try testing.expectEqual(a64.encBlr(16), std.mem.readInt(u32, bytes.items[8..12], .little));
         }
     }
 }

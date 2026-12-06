@@ -277,6 +277,117 @@ const body_gap_fill: u8 = switch (builtin_arch.target.cpu.arch) {
     else => @compileError("unsupported host arch for linker"),
 };
 
+/// AArch64 veneer size: `ADRP X16, #page_delta ; ADD X16, X16, #page_off ; BR X16` (12 bytes).
+const aarch64_veneer_bytes: usize = 12;
+
+/// Maximum aligned function-body bytes per AArch64 veneer group when a linked
+/// module exceeds `imm26` reach (±128 MiB). Leaves 32 MiB of headroom per
+/// trailing island so every call in the group reaches its own island.
+const aarch64_max_group_bytes: usize = 96 * 1024 * 1024;
+
+const IslandGroup = struct {
+    start: usize,
+    end: usize,
+    offset: u32 = 0,
+    targets: std.ArrayList(u32) = .empty,
+    target_slots: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    fn deinit(self: *IslandGroup, allocator: Allocator) void {
+        self.targets.deinit(allocator);
+        self.target_slots.deinit(allocator);
+    }
+};
+
+fn planAarch64Islands(
+    allocator: Allocator,
+    func_bodies: []const FuncBody,
+    num_imports: u32,
+    offsets: []u32,
+) Error!struct { groups: []IslandGroup, total_size: usize } {
+    const total_funcs: usize = @as(usize, num_imports) + func_bodies.len;
+
+    // Partition defined functions into contiguous groups bounded by
+    // `aarch64_max_group_bytes` (always at least 1 function per group).
+    var groups_list: std.ArrayList(IslandGroup) = .empty;
+    errdefer {
+        for (groups_list.items) |*g| g.deinit(allocator);
+        groups_list.deinit(allocator);
+    }
+
+    var idx: usize = 0;
+    while (idx < func_bodies.len) {
+        const start = idx;
+        var group_bytes: usize = 0;
+        while (idx < func_bodies.len) {
+            const aligned_start = std.mem.alignForward(usize, group_bytes, function_alignment);
+            const next_bytes = aligned_start + func_bodies[idx].bytes.len;
+            if (idx > start and next_bytes > aarch64_max_group_bytes) break;
+            group_bytes = next_bytes;
+            idx += 1;
+        }
+        try groups_list.append(allocator, .{ .start = start, .end = idx });
+    }
+
+    const groups = try groups_list.toOwnedSlice(allocator);
+    errdefer {
+        for (groups) |*g| g.deinit(allocator);
+        allocator.free(groups);
+    }
+
+    // Iterative fixed-point layout: place bodies + current islands, then add
+    // any out-of-range call target to its caller group's trailing island.
+    var total_size: usize = 0;
+    const max_iters: usize = 8;
+    for (0..max_iters) |_| {
+        var pos: usize = 0;
+        for (groups) |*g| {
+            for (g.start..g.end) |i| {
+                pos = std.mem.alignForward(usize, pos, function_alignment);
+                if (pos > std.math.maxInt(u32)) return Error.DisplacementOverflow;
+                offsets[num_imports + i] = @intCast(pos);
+                pos += func_bodies[i].bytes.len;
+            }
+            if (g.targets.items.len > 0) {
+                pos = std.mem.alignForward(usize, pos, function_alignment);
+                if (pos > std.math.maxInt(u32)) return Error.DisplacementOverflow;
+                g.offset = @intCast(pos);
+                pos += g.targets.items.len * aarch64_veneer_bytes;
+            } else {
+                g.offset = 0;
+            }
+        }
+        if (pos > std.math.maxInt(u32)) return Error.DisplacementOverflow;
+        total_size = pos;
+
+        var changed = false;
+        for (groups) |*g| {
+            for (g.start..g.end) |i| {
+                const base = offsets[num_imports + i];
+                for (func_bodies[i].call_fixups) |fx| {
+                    if (fx.target_func_idx >= total_funcs or fx.target_func_idx < num_imports) {
+                        return Error.UnknownCallTarget;
+                    }
+                    const fixup_abs: u64 = @as(u64, base) + fx.byte_offset;
+                    const target_abs: u64 = offsets[fx.target_func_idx];
+                    if (inst.wordDisp(i26, fixup_abs, target_abs) == null) {
+                        const gop = try g.target_slots.getOrPut(allocator, fx.target_func_idx);
+                        if (!gop.found_existing) {
+                            gop.value_ptr.* = @intCast(g.targets.items.len);
+                            try g.targets.append(allocator, fx.target_func_idx);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    } else {
+        return Error.DisplacementOverflow;
+    }
+
+    return .{ .groups = groups, .total_size = total_size };
+}
+
 /// Lay out and link `func_bodies` into a freshly-allocated
 /// `JitBlock`. The block returns in the executable state (caller
 /// can immediately invoke entry pointers).
@@ -316,63 +427,134 @@ pub fn link(allocator: Allocator, func_bodies: []const FuncBody, num_imports: u3
     @memset(offsets[0..num_imports], IMPORT_SENTINEL_OFFSET);
     for (func_bodies, 0..) |body, i| {
         total_size = std.mem.alignForward(usize, total_size, function_alignment);
+        if (total_size > std.math.maxInt(u32)) return Error.DisplacementOverflow;
         offsets[num_imports + i] = @intCast(total_size);
         total_size += body.bytes.len;
     }
     if (total_size == 0) return Error.AllocationFailed;
 
+    var aarch64_groups: ?[]IslandGroup = null;
+    defer if (aarch64_groups) |groups| {
+        for (groups) |*g| g.deinit(allocator);
+        allocator.free(groups);
+    };
+
+    if (comptime builtin_arch.target.cpu.arch == .aarch64) {
+        if (total_size > inst.reachBytes(i26)) {
+            const planned = try planAarch64Islands(allocator, func_bodies, num_imports, offsets);
+            aarch64_groups = planned.groups;
+            total_size = planned.total_size;
+        }
+    }
+
     var block = try jit_mem.alloc(total_size);
     errdefer jit_mem.free(block);
 
     try jit_mem.setWritable(block);
-    var copied: usize = 0;
-    for (func_bodies, 0..) |body, i| {
-        const off = offsets[num_imports + i];
-        @memset(block.bytes[copied..off], body_gap_fill);
-        @memcpy(block.bytes[off..][0..body.bytes.len], body.bytes);
-        copied = off + body.bytes.len;
-    }
+    if (comptime builtin_arch.target.cpu.arch == .aarch64) {
+        if (aarch64_groups) |groups| {
+            var copied: usize = 0;
+            for (groups) |g| {
+                for (g.start..g.end) |i| {
+                    const body = func_bodies[i];
+                    const off = offsets[num_imports + i];
+                    @memset(block.bytes[copied..off], body_gap_fill);
+                    @memcpy(block.bytes[off..][0..body.bytes.len], body.bytes);
+                    copied = off + body.bytes.len;
+                }
+                if (g.targets.items.len > 0) {
+                    @memset(block.bytes[copied..g.offset], body_gap_fill);
+                    for (g.targets.items, 0..) |target_func_idx, slot| {
+                        const veneer_off: u32 = g.offset + @as(u32, @intCast(slot * aarch64_veneer_bytes));
+                        const target_off: u32 = offsets[target_func_idx];
+                        const site_page: i64 = @intCast(veneer_off >> 12);
+                        const target_page: i64 = @intCast(target_off >> 12);
+                        const page_delta: i21 = @intCast(target_page - site_page);
+                        const page_off: u12 = @intCast(target_off & 0xFFF);
+                        std.mem.writeInt(u32, block.bytes[veneer_off..][0..4], inst.encAdrp(16, page_delta), .little);
+                        std.mem.writeInt(u32, block.bytes[veneer_off + 4 ..][0..4], inst.encAddImm12(16, 16, page_off), .little);
+                        std.mem.writeInt(u32, block.bytes[veneer_off + 8 ..][0..4], inst.encBr(16), .little);
+                    }
+                    copied = g.offset + g.targets.items.len * aarch64_veneer_bytes;
+                }
+            }
 
-    // Patch every CALL/BL placeholder. Each fixup's byte_offset
-    // is function-local; add the function's own base offset to
-    // get its absolute byte position. The encoding differs per
-    // arch (BL imm26 on ARM64; CALL rel32 on x86_64) — comptime
-    // switch picks the right path with no runtime cost.
-    for (func_bodies, 0..) |body, i| {
-        const base = offsets[num_imports + i];
-        for (body.call_fixups) |fx| {
-            // CallFixups carry wasm-space indices. Imports are
-            // routed via the trap stub by the emit pass — they
-            // must never appear here. A sentinel target is a
-            // structural emit-pass bug (post-chunk-b invariant).
-            if (fx.target_func_idx >= total_funcs) return Error.UnknownCallTarget;
-            if (fx.target_func_idx < num_imports) return Error.UnknownCallTarget;
-            const fixup_abs: i64 = @as(i64, base) + @as(i64, fx.byte_offset);
-            const target_abs: i64 = offsets[fx.target_func_idx];
-            switch (builtin_arch.target.cpu.arch) {
-                .aarch64 => {
-                    // imm26: ±128 MiB.
-                    const disp_words = inst.wordDisp(i26, @intCast(fixup_abs), @intCast(target_abs)) orelse
+            // Patch call_fixups using direct BL/B when in imm26 range, or the
+            // caller group's trailing veneer island otherwise.
+            for (groups) |g| {
+                for (g.start..g.end) |i| {
+                    const base = offsets[num_imports + i];
+                    for (func_bodies[i].call_fixups) |fx| {
+                        const fixup_abs: u32 = base + fx.byte_offset;
+                        const target_abs: u32 = offsets[fx.target_func_idx];
+                        const disp_words = inst.wordDisp(i26, fixup_abs, target_abs) orelse blk: {
+                            const slot = g.target_slots.get(fx.target_func_idx) orelse
+                                return Error.DisplacementOverflow;
+                            const veneer_off: u32 = g.offset + slot * @as(u32, @intCast(aarch64_veneer_bytes));
+                            break :blk inst.wordDisp(i26, fixup_abs, veneer_off) orelse
+                                return Error.DisplacementOverflow;
+                        };
+                        const new_word = if (fx.is_tail)
+                            inst.encB(disp_words)
+                        else
+                            inst.encBL(disp_words);
+                        std.mem.writeInt(u32, block.bytes[fixup_abs..][0..4], new_word, .little);
+                    }
+                }
+            }
+        } else {
+            var copied: usize = 0;
+            for (func_bodies, 0..) |body, i| {
+                const off = offsets[num_imports + i];
+                @memset(block.bytes[copied..off], body_gap_fill);
+                @memcpy(block.bytes[off..][0..body.bytes.len], body.bytes);
+                copied = off + body.bytes.len;
+            }
+            for (func_bodies, 0..) |body, i| {
+                const base = offsets[num_imports + i];
+                for (body.call_fixups) |fx| {
+                    if (fx.target_func_idx >= total_funcs) return Error.UnknownCallTarget;
+                    if (fx.target_func_idx < num_imports) return Error.UnknownCallTarget;
+                    const fixup_abs: u32 = base + fx.byte_offset;
+                    const target_abs: u32 = offsets[fx.target_func_idx];
+                    const disp_words = inst.wordDisp(i26, fixup_abs, target_abs) orelse
                         return Error.DisplacementOverflow;
-                    // ADR-0112 D4: `is_tail = true` → B (0x14...);
-                    // otherwise BL (0x94...). Same imm26 layout.
                     const new_word = if (fx.is_tail)
                         inst.encB(disp_words)
                     else
                         inst.encBL(disp_words);
-                    std.mem.writeInt(u32, block.bytes[@intCast(fixup_abs)..][0..4], new_word, .little);
-                },
-                .x86_64 => {
-                    // CALL rel32: 5-byte instruction (0xE8 +
-                    // disp32). disp = target - (at + 5). i32
-                    // signed range = ±2 GiB; flag overflow.
-                    const disp_bytes = target_abs - fixup_abs - 5;
-                    if (disp_bytes < std.math.minInt(i32) or disp_bytes > std.math.maxInt(i32)) {
-                        return Error.DisplacementOverflow;
-                    }
-                    inst.patchRel32(block.bytes, @intCast(fixup_abs), 5, @intCast(disp_bytes));
-                },
-                else => @compileError("unsupported host arch for linker patch loop"),
+                    std.mem.writeInt(u32, block.bytes[fixup_abs..][0..4], new_word, .little);
+                }
+            }
+        }
+    } else {
+        var copied: usize = 0;
+        for (func_bodies, 0..) |body, i| {
+            const off = offsets[num_imports + i];
+            @memset(block.bytes[copied..off], body_gap_fill);
+            @memcpy(block.bytes[off..][0..body.bytes.len], body.bytes);
+            copied = off + body.bytes.len;
+        }
+        for (func_bodies, 0..) |body, i| {
+            const base = offsets[num_imports + i];
+            for (body.call_fixups) |fx| {
+                if (fx.target_func_idx >= total_funcs) return Error.UnknownCallTarget;
+                if (fx.target_func_idx < num_imports) return Error.UnknownCallTarget;
+                const fixup_abs: i64 = @as(i64, base) + @as(i64, fx.byte_offset);
+                const target_abs: i64 = offsets[fx.target_func_idx];
+                switch (builtin_arch.target.cpu.arch) {
+                    .x86_64 => {
+                        // CALL rel32: 5-byte instruction (0xE8 +
+                        // disp32). disp = target - (at + 5). i32
+                        // signed range = ±2 GiB; flag overflow.
+                        const disp_bytes = target_abs - fixup_abs - 5;
+                        if (disp_bytes < std.math.minInt(i32) or disp_bytes > std.math.maxInt(i32)) {
+                            return Error.DisplacementOverflow;
+                        }
+                        inst.patchRel32(block.bytes, @intCast(fixup_abs), 5, @intCast(disp_bytes));
+                    },
+                    else => @compileError("unsupported host arch for linker patch loop"),
+                }
             }
         }
     }
@@ -1128,4 +1310,101 @@ test "link: frame_bytes round-trips from FuncBody to CodeMap.Entry" {
     try testing.expectEqual(@as(usize, 2), cmap.entries.len);
     try testing.expectEqual(@as(u32, 48), cmap.entries[0].frame_bytes);
     try testing.expectEqual(@as(u32, 96), cmap.entries[1].frame_bytes);
+}
+
+test "link: >128 MiB module uses aarch64 branch islands for forward, backward, tail, and wrapper calls" {
+    if (builtin.os.tag == .windows) return skip.phaseEnd(.win64);
+    const entry_buf = @import("entry_buffer_write.zig");
+    const sig_i32: zir.FuncType = .{ .params = &.{}, .results = &.{.i32} };
+    const sigs = [_]zir.FuncType{
+        sig_i32, // fn0: calls fn3 (>128 MiB forward)
+        sig_i32, // fn1: returns 42 (called >128 MiB backward + wrapped at >135 MiB)
+        sig_i32, // fn2: 135 MiB spacer body
+        sig_i32, // fn3: calls fn1 (>128 MiB backward)
+        sig_i32, // fn4: return_call fn1 (>128 MiB backward tail)
+    };
+
+    // fn0: call 3 ; end
+    var fn0 = ZirFunc.init(0, sigs[0], &.{});
+    defer fn0.deinit(testing.allocator);
+    try fn0.instrs.append(testing.allocator, .{ .op = .call, .payload = 3 });
+    try fn0.instrs.append(testing.allocator, .{ .op = .end });
+    fn0.liveness = .{ .ranges = &[_]zir.LiveRange{.{ .def_pc = 0, .last_use_pc = 1 }} };
+    const fn0_slots = [_]u16{0};
+    const out0 = try emit.compile(testing.allocator, &fn0, .{ .slots = &fn0_slots, .n_slots = 1 }, &sigs, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+    defer emit.deinit(testing.allocator, out0);
+
+    // fn1: i32.const 42 ; end
+    var fn1 = ZirFunc.init(1, sigs[1], &.{});
+    defer fn1.deinit(testing.allocator);
+    try fn1.instrs.append(testing.allocator, .{ .op = .@"i32.const", .payload = 42 });
+    try fn1.instrs.append(testing.allocator, .{ .op = .end });
+    fn1.liveness = .{ .ranges = &[_]zir.LiveRange{.{ .def_pc = 0, .last_use_pc = 1 }} };
+    const fn1_slots = [_]u16{0};
+    const out1 = try emit.compile(testing.allocator, &fn1, .{ .slots = &fn1_slots, .n_slots = 1 }, &sigs, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+    defer emit.deinit(testing.allocator, out1);
+
+    // fn2: 135 MiB spacer (> 128 MiB imm26 reach).
+    const spacer = try testing.allocator.alloc(u8, 135 * 1024 * 1024);
+    defer testing.allocator.free(spacer);
+    @memset(spacer, 0);
+
+    // fn3: call 1 ; end
+    var fn3 = ZirFunc.init(3, sigs[3], &.{});
+    defer fn3.deinit(testing.allocator);
+    try fn3.instrs.append(testing.allocator, .{ .op = .call, .payload = 1 });
+    try fn3.instrs.append(testing.allocator, .{ .op = .end });
+    fn3.liveness = .{ .ranges = &[_]zir.LiveRange{.{ .def_pc = 0, .last_use_pc = 1 }} };
+    const fn3_slots = [_]u16{0};
+    const out3 = try emit.compile(testing.allocator, &fn3, .{ .slots = &fn3_slots, .n_slots = 1 }, &sigs, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+    defer emit.deinit(testing.allocator, out3);
+
+    // fn4: return_call 1 ; end
+    var fn4 = ZirFunc.init(4, sigs[4], &.{});
+    defer fn4.deinit(testing.allocator);
+    try fn4.instrs.append(testing.allocator, .{ .op = .return_call, .payload = 1 });
+    try fn4.instrs.append(testing.allocator, .{ .op = .end });
+    fn4.liveness = .{ .ranges = &[_]zir.LiveRange{} };
+    const out4 = try emit.compile(testing.allocator, &fn4, .{ .slots = &.{}, .n_slots = 0 }, &sigs, &.{}, 0, &.{}, &.{}, .i32, &.{}, false, false);
+    defer emit.deinit(testing.allocator, out4);
+
+    const bodies = [_]FuncBody{
+        .{ .bytes = out0.bytes, .call_fixups = out0.call_fixups },
+        .{ .bytes = out1.bytes, .call_fixups = out1.call_fixups },
+        .{ .bytes = spacer, .call_fixups = &.{} },
+        .{ .bytes = out3.bytes, .call_fixups = out3.call_fixups },
+        .{ .bytes = out4.bytes, .call_fixups = out4.call_fixups },
+    };
+    const specs = [_]WrapperSpec{
+        .{ .func_idx = 1, .sig = sig_i32 }, // wrapper at >135 MiB → body at ~0
+    };
+    var module = try linkWithThunks(testing.allocator, &bodies, 0, &specs);
+    defer module.deinit(testing.allocator);
+
+    // Verify 16-byte alignment preserved across islands.
+    for (module.func_offsets) |off| try testing.expectEqual(@as(u32, 0), off % 16);
+
+    var memory: [0]u8 = .{};
+    var rt: jit_abi.JitRuntime = .{
+        .vm_base = &memory,
+        .mem_limit = 0,
+        .funcptr_base = undefined,
+        .table_size = 0,
+        .typeidx_base = undefined,
+        .trap_flag = 0,
+        .globals_base = undefined,
+        .globals_count = 0,
+        .host_dispatch_base = undefined,
+        .host_dispatch_count = 0,
+    };
+    const Fn = *const fn (rt: *jit_abi.JitRuntime) callconv(.c) u32;
+    // Direct >128 MiB forward + backward call (survives linkWithThunks block copy).
+    try testing.expectEqual(@as(u32, 42), try entry_mod.callEntrySafe(&rt, u32, module.entry(0, Fn), .{}));
+    // Direct >128 MiB backward tail call.
+    try testing.expectEqual(@as(u32, 42), try entry_mod.callEntrySafe(&rt, u32, module.entry(4, Fn), .{}));
+    // Wrapper thunk at >135 MiB calling fn1 near offset 0 via ADRP+ADD+BLR X16.
+    var args_buf: [1]u64 = .{0};
+    var results_buf: [1]u64 = .{0};
+    try entry_buf.invokeBufferWrite(&rt, module.entry_buf(1, entry_buf.BufferWriteFn), &args_buf, &results_buf);
+    try testing.expectEqual(@as(u32, 42), @as(u32, @intCast(results_buf[0] & 0xFFFFFFFF)));
 }

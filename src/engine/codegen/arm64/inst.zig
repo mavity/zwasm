@@ -663,6 +663,17 @@ pub fn encAdr(rd: Xn, byte_offset: i21) u32 {
     return 0x10000000 | (immlo << 29) | (immhi << 5) | @as(u32, rd);
 }
 
+/// `ADRP Xd, page_offset` — form 4 KiB page-aligned PC-relative address
+/// (`(PC & ~0xFFF) + (page_offset << 12)`). `page_offset` is a signed
+/// 21-bit count of 4 KiB pages (±4 GiB).
+/// Encoding: `1 [immlo:2] 10000 [immhi:19] [Rd:5]` = `0x90000000`.
+pub fn encAdrp(rd: Xn, page_offset: i21) u32 {
+    const u: u32 = @as(u32, @bitCast(@as(i32, page_offset))) & 0x1FFFFF;
+    const immlo: u32 = u & 0x3;
+    const immhi: u32 = (u >> 2) & 0x7FFFF;
+    return 0x90000000 | (immlo << 29) | (immhi << 5) | @as(u32, rd);
+}
+
 /// `CBZ Wn, disp` — branch when Wn == 0; imm19 in instruction words
 /// (±1 MiB).
 /// Encoding: `0 011010 0 [imm19:19] [Rt:5]` = `0x34000000`.
@@ -1357,6 +1368,19 @@ test "encAdr places imm21's two extremes across immlo and immhi" {
     // +2^20-1: immlo = 0b11, immhi = 0x3FFFF. -2^20: immlo = 0, immhi = 0x40000.
     try testing.expectEqual(@as(u32, 0x10000000 | (3 << 29) | (0x3FFFF << 5)), encAdr(0, std.math.maxInt(i21)));
     try testing.expectEqual(@as(u32, 0x10000000 | (0x40000 << 5)), encAdr(0, std.math.minInt(i21)));
+}
+
+test "encAdrp x16, +1 — `adrp x16, .+4096` → 0xB0000010" {
+    try testing.expectEqual(@as(u32, 0xB0000010), encAdrp(16, 1));
+}
+
+test "encAdrp x16, -1 — `adrp x16, .-4096` → 0xF0FFFFF0" {
+    try testing.expectEqual(@as(u32, 0xF0FFFFF0), encAdrp(16, -1));
+}
+
+test "encAdrp places imm21's two extremes across immlo and immhi" {
+    try testing.expectEqual(@as(u32, 0x90000000 | (3 << 29) | (0x3FFFF << 5)), encAdrp(0, std.math.maxInt(i21)));
+    try testing.expectEqual(@as(u32, 0x90000000 | (0x40000 << 5)), encAdrp(0, std.math.minInt(i21)));
 }
 
 test "encMulReg x0, x1, x2 — `mul x0, x1, x2` → 0x9B027C20" {
